@@ -48,13 +48,15 @@ kotlin {
     explicitApi()
 }
 
-val javadocJar by tasks.register<Jar>("dokkaJavadocJar") {
+val javadocJar = tasks.register<Jar>("dokkaJavadocJar") {
+    description = "Build the javadoc jar"
     dependsOn(tasks.dokkaGeneratePublicationJavadoc)
     archiveClassifier.set("javadoc")
     from(tasks.dokkaGeneratePublicationJavadoc.flatMap { it.outputDirectory })
 }
 
-val sourcesJar by tasks.registering(Jar::class) {
+val sourcesJar = tasks.register<Jar>("sourcesJar") {
+    description = "Build the sources jar"
     archiveClassifier.set("sources")
     from(sourceSets.getByName("main").allSource)
 }
