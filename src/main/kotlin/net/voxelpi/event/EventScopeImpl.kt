@@ -89,8 +89,8 @@ internal class EventScopeImpl(
         return visited
     }
 
-    private val parentScopes: MutableList<EventScopeImpl> = mutableListOf()
-    private val subScopes: MutableList<EventScopeImpl> = mutableListOf()
+    private val parentScopes: MutableSet<EventScopeImpl> = linkedSetOf()
+    private val subScopes: MutableSet<EventScopeImpl> = linkedSetOf()
     private val subscriptions: SubscriptionsCache = mutableMapOf()
 
     private val childSubscriptionsCache: SubscriptionsCache = mutableMapOf()
@@ -284,6 +284,10 @@ internal class EventScopeImpl(
     override fun register(scope: EventScope) {
         require(scope is EventScopeImpl)
         withBothGraphs(scope) {
+            if (scope in subScopes) {
+                return
+            }
+
             // Merge the graphs if needed.
             if (scope.graph === graph) {
                 // Since the graphs are the same, we must check the possibility of a cycle.

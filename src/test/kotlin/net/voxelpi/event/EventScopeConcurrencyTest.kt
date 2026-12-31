@@ -11,6 +11,27 @@ import kotlin.test.assertEquals
 
 class EventScopeConcurrencyTest {
 
+    @Test
+    fun `one unregister removes a connection after repeated and concurrent registrations`() {
+        val parent = eventScope()
+        val child = eventScope()
+        val calls = mutableListOf<String>()
+        parent.on<String>(0) { calls.add("parent") }
+        child.on<String>(1) { calls.add("child") }
+
+        concurrently({ parent.register(child) }, { parent.register(child) })
+        parent.register(child)
+        parent.post("attached")
+        child.post("attached")
+        assertEquals(listOf("parent", "child", "parent", "child"), calls)
+
+        calls.clear()
+        parent.unregister(child)
+        parent.post("detached")
+        child.post("detached")
+        assertEquals(listOf("parent", "child"), calls)
+    }
+
     private fun concurrently(vararg workers: () -> Unit) {
         val barrier = CyclicBarrier(workers.size)
         val pool = Executors.newFixedThreadPool(workers.size) { task ->
