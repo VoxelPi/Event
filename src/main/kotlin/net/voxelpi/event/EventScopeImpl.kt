@@ -241,7 +241,7 @@ internal class EventScopeImpl(
     }
 
     override fun annotatedSubScope(instance: Any): EventScope? = withGraphLock {
-        subScopes.find { it.annotatedInstance == instance }
+        subScopes.find { it.annotatedInstance === instance }
     }
 
     /**

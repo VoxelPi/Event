@@ -51,18 +51,21 @@ public sealed interface EventScope {
      * Only methods that are annotated with the [net.voxelpi.event.annotation.Subscribe] annotation,
      * take exactly one parameter and return void.
      *
-     * @return the created sub scope.
+     * Registration uses object identity. Repeated calls with the same instance on this scope
+     * reuse its existing sub scope. Distinct instances register independently even if equal.
+     *
+     * @return the existing or newly created sub scope.
      */
     public fun registerAnnotated(instance: Any): EventScope
 
     /**
-     * Unregisters the sub scope associated with the given [instance] from this event scope.
+     * Unregisters the sub scope associated with this exact [instance] from this event scope.
      * If this scope has no sub scope that is associated with the given [instance] nothing happens.
      */
     public fun unregisterAnnotated(instance: Any)
 
     /**
-     * Returns the sub scope associated with the given [instance], or null if no such sub scope exists.
+     * Returns the sub scope associated with this exact [instance], or null if no such sub scope exists.
      */
     public fun annotatedSubScope(instance: Any): EventScope?
 

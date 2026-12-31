@@ -6,8 +6,39 @@ import org.junit.jupiter.api.assertThrows
 import kotlin.reflect.typeOf
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertSame
 
 class EventScopeImplTest {
+
+    @Test
+    fun `equal annotated instances receive one call each and unregister independently`() {
+        data class Listener(val id: Int) {
+            val events = mutableListOf<String>()
+
+            @Subscribe
+            fun handle(event: String) {
+                events.add(event)
+            }
+        }
+
+        val scope = eventScope()
+        val first = Listener(1)
+        val second = Listener(1)
+        val firstScope = scope.registerAnnotated(first)
+        assertNull(scope.annotatedSubScope(second))
+        val secondScope = scope.registerAnnotated(second)
+        assertSame(firstScope, scope.registerAnnotated(first))
+        assertSame(secondScope, scope.registerAnnotated(second))
+
+        scope.post("both").throwOnFailure()
+        scope.unregisterAnnotated(second)
+        assertNull(scope.annotatedSubScope(second))
+        assertSame(firstScope, scope.annotatedSubScope(first))
+        scope.post("first").throwOnFailure()
+        assertEquals(listOf("both", "first"), first.events)
+        assertEquals(listOf("both"), second.events)
+    }
 
     @Test
     fun `reject cycles without changing existing connections or subscriptions`() {
