@@ -28,6 +28,8 @@ public sealed interface EventScope {
     /**
      * Registers the given [scope] as a sub scope.
      * All events fired in this scope will also be fired in the sub scope.
+     *
+     * @throws IllegalArgumentException if [scope] is this scope or one of its ancestors as this would cause a cycle.
      */
     public fun register(scope: EventScope)
 

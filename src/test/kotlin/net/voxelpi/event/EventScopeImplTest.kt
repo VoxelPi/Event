@@ -10,6 +10,35 @@ import kotlin.test.assertNotNull
 class EventScopeImplTest {
 
     @Test
+    fun `reject cycles without changing existing connections or subscriptions`() {
+        val root = eventScope()
+        assertThrows<IllegalArgumentException> { root.register(root) }
+        val left = root.createSubScope()
+        val right = root.createSubScope()
+        val leaf = left.createSubScope()
+        right.register(leaf)
+        val calls = mutableListOf<String>()
+        root.on<String>(0) { calls.add("root") }
+        leaf.on<String>(1) { calls.add("leaf") }
+        root.post("warm")
+        calls.clear()
+
+        assertThrows<IllegalArgumentException> { left.register(root) }
+        assertThrows<IllegalArgumentException> { leaf.register(root) }
+        assertThrows<IllegalArgumentException> { leaf.register(right) }
+        root.post("unchanged")
+        assertEquals(listOf("root", "leaf"), calls)
+
+        calls.clear()
+        left.unregister(leaf)
+        assertThrows<IllegalArgumentException> { leaf.register(root) }
+        right.unregister(leaf)
+        root.post("detached")
+        assertEquals(listOf("root"), calls)
+        leaf.register(root)
+    }
+
+    @Test
     fun `test that events are handled`() {
         val scope = eventScope()
 

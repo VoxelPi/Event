@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.reflect.KType
 import kotlin.reflect.typeOf
 import kotlin.test.assertEquals
@@ -27,6 +28,25 @@ class EventScopeConcurrencyTest {
         } finally {
             pool.shutdownNow()
         }
+    }
+
+    @Test
+    fun `opposing concurrent registrations accept exactly one direction`() {
+        val a = eventScope()
+        val b = eventScope()
+        val rejected = AtomicInteger()
+
+        fun attach(parent: EventScope, child: EventScope) {
+            try {
+                parent.register(child)
+            } catch (_: IllegalArgumentException) {
+                rejected.incrementAndGet()
+            }
+        }
+        concurrently({ attach(a, b) }, { attach(b, a) })
+        assertEquals(1, rejected.get())
+        val listener = a.on<String> { }
+        assertEquals(listOf(listener), b.collectiveSubscriptionsForType<String>().toList())
     }
 
     @Test

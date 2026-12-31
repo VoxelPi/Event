@@ -259,11 +259,37 @@ internal class EventScopeImpl(
         cacheUnregisterSubscription(subscription)
     }
 
+    /**
+     * Checks whether adding the given [child] as a child would cause a cycle.
+     * Adding a child closes a cycle exactly when it is this scope or one of its ancestors.
+     */
+    private fun wouldCreateCycle(child: EventScopeImpl): Boolean {
+        val visited = mutableSetOf(this)
+        val pending = ArrayDeque<EventScopeImpl>()
+        pending.add(this)
+        while (pending.isNotEmpty()) {
+            val current = pending.removeFirst()
+            if (current === child) {
+                return true
+            }
+            for (parent in current.parentScopes) {
+                if (visited.add(parent)) {
+                    pending.add(parent)
+                }
+            }
+        }
+        return false
+    }
+
     override fun register(scope: EventScope) {
         require(scope is EventScopeImpl)
         withBothGraphs(scope) {
-            // Merge graphs if needed.
-            if (scope.graph !== graph) {
+            // Merge the graphs if needed.
+            if (scope.graph === graph) {
+                // Since the graphs are the same, we must check the possibility of a cycle.
+                require(!wouldCreateCycle(scope)) { "Registering this scope would create a cycle." }
+            } else {
+                // A single edge between disconnected graphs cannot create a cycle.
                 val component = checkNotNull(scope.componentUnlessConnectedTo(this))
                 for (member in component) {
                     member.graph = graph
