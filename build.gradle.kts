@@ -2,7 +2,7 @@ plugins {
     alias(libs.plugins.kotlin)
     alias(libs.plugins.dokka)
     alias(libs.plugins.dokka.javadoc)
-    alias(libs.plugins.ktlint)
+    alias(libs.plugins.kotlinter)
     `java-library`
     `maven-publish`
     signing
@@ -31,16 +31,11 @@ tasks {
     test {
         useJUnitPlatform()
     }
+}
 
-    ktlint {
-        version.set("1.0.0")
-        verbose.set(true)
-        outputToConsole.set(true)
-        coloredOutput.set(true)
-        reporters {
-            reporter(org.jlleitschuh.gradle.ktlint.reporter.ReporterType.CHECKSTYLE)
-        }
-    }
+kotlinter {
+    ktlintVersion = "2.0.0"
+    reporters = arrayOf("checkstyle", "plain")
 }
 
 kotlin {
