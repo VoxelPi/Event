@@ -12,6 +12,50 @@ import kotlin.test.assertSame
 class EventScopeImplTest {
 
     @Test
+    fun `each matching subscription runs once across repeated diamonds and unequal paths`() {
+        val root = eventScope()
+        val top = eventScope()
+        var bottom = top
+        repeat(24) {
+            val left = bottom.createSubScope()
+            val right = bottom.createSubScope()
+            bottom = left.createSubScope()
+            right.register(bottom)
+        }
+        top.register(bottom)
+        val leaf = eventScope()
+        val calls = mutableListOf<String>()
+        root.on<Any>(2) { calls.add("root") }
+        leaf.on<CharSequence>(0) { calls.add("leaf") }
+        root.register(top)
+        bottom.register(leaf)
+
+        fun checkPost(scope: EventScope, vararg expected: String) {
+            calls.clear()
+            scope.post("event").throwOnFailure()
+            assertEquals(expected.toList(), calls)
+        }
+        checkPost(root, "leaf", "root")
+        checkPost(leaf, "leaf", "root")
+        val listener = bottom.on<String>(1) { calls.add("bottom") }
+        checkPost(root, "leaf", "bottom", "root")
+        listener.cancel()
+        checkPost(root, "leaf", "root")
+
+        bottom.unregister(leaf)
+        checkPost(root, "root")
+        bottom.register(leaf)
+        checkPost(root, "leaf", "root")
+        checkPost(leaf, "leaf", "root")
+        root.unregister(top)
+        checkPost(leaf, "leaf")
+        root.register(top)
+        top.unregister(bottom)
+        checkPost(root, "leaf", "root")
+        checkPost(leaf, "leaf", "root")
+    }
+
+    @Test
     fun `equal annotated instances receive one call each and unregister independently`() {
         data class Listener(val id: Int) {
             val events = mutableListOf<String>()

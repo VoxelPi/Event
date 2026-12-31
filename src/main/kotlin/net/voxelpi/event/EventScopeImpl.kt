@@ -200,7 +200,7 @@ internal class EventScopeImpl(
         } else {
             subscriptions[subscription.type] = sortedSetOf(EventSubscriptionComparator, subscription)
         }
-        cacheRegisterSubscription(subscription)
+        propagateSubscription(subscription, register = true)
 
         subscription
     }
@@ -256,7 +256,7 @@ internal class EventScopeImpl(
             subscriptions.remove(subscription.type)
         }
 
-        cacheUnregisterSubscription(subscription)
+        propagateSubscription(subscription, register = false)
     }
 
     /**
@@ -339,142 +339,115 @@ internal class EventScopeImpl(
         return scope
     }
 
-    private fun cacheRegisterSubscription(subscription: EventSubscriptionImpl<*>) {
-        eventTypeCache.keys.removeAll { it.isSubtypeOf(subscription.type) }
-
-        for (childScope in subScopes) {
-            childScope.cacheRegisterSubscriptionByParent(subscription)
-        }
-        for (parentScope in parentScopes) {
-            parentScope.cacheRegisterSubscriptionByChild(subscription)
-        }
-    }
-
-    private fun cacheRegisterSubscriptionByParent(subscription: EventSubscriptionImpl<*>) {
-        eventTypeCache.keys.removeAll { it.isSubtypeOf(subscription.type) }
-
-        if (subscription.type in parentSubscriptionsCache) {
-            parentSubscriptionsCache[subscription.type]!!.add(subscription)
-        } else {
-            parentSubscriptionsCache[subscription.type] = sortedSetOf(EventSubscriptionComparator, subscription)
+    /**
+     * Updates this scope and each reachable scope once in topological order under the graph lock.
+     * Only incoming edges from affected scopes count as dependencies. On removal, every changed
+     * branch must finish rebuilding before a shared scope reads its neighbors' caches.
+     */
+    private inline fun propagate(next: (EventScopeImpl) -> Set<EventScopeImpl>, update: (EventScopeImpl) -> Unit) {
+        if (next(this).isEmpty()) {
+            update(this)
+            return
         }
 
-        for (childScope in subScopes) {
-            childScope.cacheRegisterSubscriptionByParent(subscription)
+        val dependencies = hashMapOf<EventScopeImpl, Int>()
+        val pending = ArrayDeque<EventScopeImpl>()
+        pending.add(this)
+        while (pending.isNotEmpty()) {
+            for (scope in next(pending.removeFirst())) {
+                val count = dependencies[scope] ?: 0
+                if (count == 0) {
+                    pending.add(scope)
+                }
+                dependencies[scope] = count + 1
+            }
         }
-    }
 
-    private fun cacheRegisterSubscriptionByChild(subscription: EventSubscriptionImpl<*>) {
-        eventTypeCache.keys.removeAll { it.isSubtypeOf(subscription.type) }
-
-        if (subscription.type in childSubscriptionsCache) {
-            childSubscriptionsCache[subscription.type]!!.add(subscription)
-        } else {
-            childSubscriptionsCache[subscription.type] = sortedSetOf(EventSubscriptionComparator, subscription)
-        }
-
-        for (parentScope in parentScopes) {
-            parentScope.cacheRegisterSubscriptionByChild(subscription)
-        }
-    }
-
-    private fun cacheUnregisterSubscription(subscription: EventSubscriptionImpl<*>) {
-        eventTypeCache.keys.removeAll { it.isSubtypeOf(subscription.type) }
-
-        for (childScope in subScopes) {
-            childScope.cacheUnregisterSubscriptionByParent(subscription)
-        }
-        for (parentScope in parentScopes) {
-            parentScope.cacheUnregisterSubscriptionByChild(subscription)
+        pending.add(this)
+        while (pending.isNotEmpty()) {
+            val current = pending.removeFirst()
+            update(current)
+            for (scope in next(current)) {
+                val remaining = dependencies.getValue(scope) - 1
+                dependencies[scope] = remaining
+                if (remaining == 0) {
+                    pending.add(scope)
+                }
+            }
         }
     }
 
-    private fun cacheUnregisterSubscriptionByParent(subscription: EventSubscriptionImpl<*>) {
+    private fun propagateSubscription(subscription: EventSubscriptionImpl<*>, register: Boolean) {
+        fun update(scope: EventScopeImpl, cache: SubscriptionsCache) {
+            scope.eventTypeCache.keys.removeAll { it.isSubtypeOf(subscription.type) }
+            if (register) {
+                cache.getOrPut(subscription.type) { subscriptionTreeSet() }.add(subscription)
+            } else {
+                val listeners = cache[subscription.type] ?: return
+                listeners.remove(subscription)
+                if (listeners.isEmpty()) {
+                    cache.remove(subscription.type)
+                }
+            }
+        }
+
         eventTypeCache.keys.removeAll { it.isSubtypeOf(subscription.type) }
-
-        parentSubscriptionsCache[subscription.type]?.remove(subscription)
-        if (parentSubscriptionsCache[subscription.type]?.isEmpty() == true) {
-            parentSubscriptionsCache.remove(subscription.type)
+        propagate({ it.subScopes }) { scope ->
+            if (scope !== this) {
+                update(scope, scope.parentSubscriptionsCache)
+            }
         }
-
-        for (childScope in subScopes) {
-            childScope.cacheUnregisterSubscriptionByParent(subscription)
-        }
-    }
-
-    private fun cacheUnregisterSubscriptionByChild(subscription: EventSubscriptionImpl<*>) {
-        eventTypeCache.keys.removeAll { it.isSubtypeOf(subscription.type) }
-
-        childSubscriptionsCache[subscription.type]?.remove(subscription)
-        if (childSubscriptionsCache[subscription.type]?.isEmpty() == true) {
-            childSubscriptionsCache.remove(subscription.type)
-        }
-
-        for (parentScope in parentScopes) {
-            parentScope.cacheUnregisterSubscriptionByChild(subscription)
+        propagate({ it.parentScopes }) { scope ->
+            if (scope !== this) {
+                update(scope, scope.childSubscriptionsCache)
+            }
         }
     }
 
     private fun cacheRegisterParentScope(parentScope: EventScopeImpl) {
-        val parentTypes = parentScope.subscribedEventTypesForChildScope()
-        eventTypeCache.keys.removeAll { eventType -> parentTypes.any { eventType.isSubtypeOf(it) } }
-
-        // Merge into parent subscription cache.
-        parentSubscriptionsCache.mergeAll(parentScope.subscriptions)
-        parentSubscriptionsCache.mergeAll(parentScope.parentSubscriptionsCache)
-
-        // Forward cache update to all child scopes.
-        for (childScope in subScopes) {
-            childScope.cacheRegisterParentScope(parentScope)
+        val types = parentScope.subscribedEventTypesForChildScope()
+        propagate({ it.subScopes }) { scope ->
+            scope.invalidateEventTypes(types)
+            scope.parentSubscriptionsCache.mergeAll(parentScope.subscriptions)
+            scope.parentSubscriptionsCache.mergeAll(parentScope.parentSubscriptionsCache)
         }
     }
 
     private fun cacheRegisterChildScope(childScope: EventScopeImpl) {
-        val childTypes = childScope.subscribedEventTypesForParentScope()
-        eventTypeCache.keys.removeAll { eventType -> childTypes.any { eventType.isSubtypeOf(it) } }
-
-        // Merge into child subscription cache.
-        childSubscriptionsCache.mergeAll(childScope.subscriptions)
-        childSubscriptionsCache.mergeAll(childScope.childSubscriptionsCache)
-
-        // Forward cache update to all parent scopes.
-        for (parentScope in parentScopes) {
-            parentScope.cacheRegisterChildScope(childScope)
+        val types = childScope.subscribedEventTypesForParentScope()
+        propagate({ it.parentScopes }) { scope ->
+            scope.invalidateEventTypes(types)
+            scope.childSubscriptionsCache.mergeAll(childScope.subscriptions)
+            scope.childSubscriptionsCache.mergeAll(childScope.childSubscriptionsCache)
         }
     }
 
     private fun cacheUnregisterParentScope(parentScope: EventScopeImpl) {
-        val parentTypes = parentScope.subscribedEventTypesForChildScope()
-        eventTypeCache.keys.removeAll { eventType -> parentTypes.any { eventType.isSubtypeOf(it) } }
-
-        // Rebuild parent subscription cache.
-        parentSubscriptionsCache.clear()
-        for (scope in parentScopes) {
-            parentSubscriptionsCache.mergeAll(scope.subscriptions)
-            parentSubscriptionsCache.mergeAll(scope.parentSubscriptionsCache)
-        }
-
-        // Forward cache update to all child scopes.
-        for (childScope in subScopes) {
-            childScope.cacheUnregisterParentScope(parentScope)
+        val types = parentScope.subscribedEventTypesForChildScope()
+        propagate({ it.subScopes }) { scope ->
+            scope.invalidateEventTypes(types)
+            scope.parentSubscriptionsCache.clear()
+            for (parent in scope.parentScopes) {
+                scope.parentSubscriptionsCache.mergeAll(parent.subscriptions)
+                scope.parentSubscriptionsCache.mergeAll(parent.parentSubscriptionsCache)
+            }
         }
     }
 
     private fun cacheUnregisterChildScope(childScope: EventScopeImpl) {
-        val childTypes = childScope.subscribedEventTypesForParentScope()
-        eventTypeCache.keys.removeAll { eventType -> childTypes.any { eventType.isSubtypeOf(it) } }
-
-        // Rebuild child subscription cache.
-        childSubscriptionsCache.clear()
-        for (scope in subScopes) {
-            childSubscriptionsCache.mergeAll(scope.subscriptions)
-            childSubscriptionsCache.mergeAll(scope.childSubscriptionsCache)
+        val types = childScope.subscribedEventTypesForParentScope()
+        propagate({ it.parentScopes }) { scope ->
+            scope.invalidateEventTypes(types)
+            scope.childSubscriptionsCache.clear()
+            for (child in scope.subScopes) {
+                scope.childSubscriptionsCache.mergeAll(child.subscriptions)
+                scope.childSubscriptionsCache.mergeAll(child.childSubscriptionsCache)
+            }
         }
+    }
 
-        // Forward cache update to all parent scopes.
-        for (parentScope in parentScopes) {
-            parentScope.cacheUnregisterChildScope(childScope)
-        }
+    private fun invalidateEventTypes(types: Set<KType>) {
+        eventTypeCache.keys.removeAll { eventType -> types.any { eventType.isSubtypeOf(it) } }
     }
 
     object EventSubscriptionComparator : Comparator<EventSubscriptionImpl<*>> {
