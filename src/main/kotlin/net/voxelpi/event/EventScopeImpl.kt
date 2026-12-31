@@ -175,17 +175,20 @@ internal class EventScopeImpl(
         val eventSubscriptions = collectiveSubscriptionsForType(eventType)
 
         // Post event to subscribers.
-        val exceptions = mutableMapOf<EventSubscription<*>, Throwable>()
+        var exceptions: MutableMap<EventSubscription<*>, Throwable>? = null
         for (subscription in eventSubscriptions) {
             try {
                 (subscription as EventSubscriptionImpl<Any>).callback.invoke(event)
             } catch (exception: Exception) {
+                if (exceptions == null) {
+                    exceptions = mutableMapOf()
+                }
                 exceptions[subscription] = exception
             }
         }
 
         // Return result
-        return if (exceptions.isEmpty()) {
+        return if (exceptions == null) {
             PostResult.Success
         } else {
             PostResult.Failure(exceptions)

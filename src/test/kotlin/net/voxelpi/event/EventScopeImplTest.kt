@@ -12,6 +12,24 @@ import kotlin.test.assertSame
 class EventScopeImplTest {
 
     @Test
+    fun `posting collects all failures and continues dispatch`() {
+        val scope = eventScope()
+        val firstError = IllegalArgumentException()
+        val secondError = IllegalStateException()
+        val first = scope.on<String>(0) { throw firstError }
+        val second = scope.on<String>(1) { throw secondError }
+        val events = mutableListOf<String>()
+        scope.on<String>(2) { events.add(it) }
+
+        val result = scope.post("failed") as PostResult.Failure
+        assertEquals(PostResult.Failure(mapOf(first to firstError, second to secondError)), result)
+        first.cancel()
+        second.cancel()
+        assertSame(PostResult.Success, scope.post("successful"))
+        assertEquals(listOf("failed", "successful"), events)
+    }
+
+    @Test
     fun `each matching subscription runs once across repeated diamonds and unequal paths`() {
         val root = eventScope()
         val top = eventScope()
