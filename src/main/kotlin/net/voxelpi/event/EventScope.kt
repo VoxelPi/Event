@@ -6,6 +6,12 @@ import kotlin.reflect.typeOf
 /**
  * An event scope. Its purpose is to handle the event bus logic.
  * It allows to register event subscribers, sub scopes, and to post events.
+ *
+ * Posting, changing subscriptions and connecting or disconnecting scopes are thread-safe.
+ * Disconnected graphs can be modified independently. Cached posts can proceed during updates.
+ * Each post takes an ordered snapshot of matching listeners and invokes them without holding
+ * the scope lock. Changes during dispatch affect subsequent snapshots, including nested posts.
+ * Concurrent posts may invoke the same listener concurrently.
  */
 public sealed interface EventScope {
 

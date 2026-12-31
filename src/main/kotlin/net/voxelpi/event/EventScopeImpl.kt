@@ -1,18 +1,93 @@
 package net.voxelpi.event
 
 import net.voxelpi.event.annotation.Subscribe
+import java.util.Collections
 import java.util.Comparator
 import java.util.TreeSet
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.reflect.KType
 import kotlin.reflect.full.findAnnotation
 import kotlin.reflect.full.isSubtypeOf
 import kotlin.reflect.full.memberFunctions
 import kotlin.reflect.typeOf
 
+private val nextGraphId = AtomicLong()
+
+private class EventScopeGraph {
+    val id = nextGraphId.getAndIncrement()
+}
+
 internal class EventScopeImpl(
     private val annotatedInstance: Any? = null,
 ) : EventScope {
+
+    @Volatile
+    private var graph = EventScopeGraph()
+
+    // A concurrent merge or split can change the monitor while we wait for it.
+    private inline fun <T> withGraphLock(action: () -> T): T {
+        while (true) {
+            val current = graph
+            synchronized(current) {
+                if (graph === current) return action()
+            }
+        }
+    }
+
+    private inline fun <T> withBothGraphs(other: EventScopeImpl, action: () -> T): T {
+        while (true) {
+            val a = graph
+            val b = other.graph
+            // Always acquire in creation order, even for simultaneous cross-graph attachments.
+            synchronized(if (a.id <= b.id) a else b) {
+                synchronized(if (a.id <= b.id) b else a) {
+                    if (graph === a && other.graph === b) return action()
+                }
+            }
+        }
+    }
+
+    /**
+     * Finds the scopes that must move together when assigning a graph lock.
+     *
+     * Searches breadth-first from this scope, following both parent and child links.
+     * After a link is removed, another path to [target] may still exist through a shared
+     * parent or child. In that case the search stops early and both scopes keep the same lock.
+     *
+     * The caller must hold this scope's graph lock throughout the search.
+     *
+     * @param target A distinct scope to check for connectivity with this scope.
+     * @return `null` if [target] is reachable, otherwise the entire connected component
+     * containing this scope, including this scope itself.
+     */
+    private fun componentUnlessConnectedTo(target: EventScopeImpl): Set<EventScopeImpl>? {
+        if (parentScopes.isEmpty() && subScopes.isEmpty()) {
+            return setOf(this)
+        }
+
+        val visited = mutableSetOf(this)
+        val pending = ArrayDeque<EventScopeImpl>()
+        pending.add(this)
+        while (pending.isNotEmpty()) {
+            val scope = pending.removeFirst()
+            if (scope === target) {
+                return null
+            }
+            for (parent in scope.parentScopes) {
+                if (visited.add(parent)) {
+                    pending.add(parent)
+                }
+            }
+            for (child in scope.subScopes) {
+                if (visited.add(child)) {
+                    pending.add(child)
+                }
+            }
+        }
+        return visited
+    }
 
     private val parentScopes: MutableList<EventScopeImpl> = mutableListOf()
     private val subScopes: MutableList<EventScopeImpl> = mutableListOf()
@@ -20,76 +95,78 @@ internal class EventScopeImpl(
 
     private val childSubscriptionsCache: SubscriptionsCache = mutableMapOf()
     private val parentSubscriptionsCache: SubscriptionsCache = mutableMapOf()
-    private val eventTypeCache: SubscriptionsCache = mutableMapOf()
+    private val eventTypeCache = ConcurrentHashMap<KType, List<EventSubscriptionImpl<*>>>()
 
     /**
      * Returns all subscriptions that should be used by this scope.
      */
-    fun subscriptionsForCurrentScope(): List<EventSubscriptionImpl<*>> {
+    fun subscriptionsForCurrentScope(): List<EventSubscriptionImpl<*>> = withGraphLock {
         val subscriptions = subscriptions.values.flatten().toMutableList()
         subscriptions.addAll(parentSubscriptionsCache.values.flatten())
         subscriptions.addAll(childSubscriptionsCache.values.flatten())
-        return subscriptions
+        subscriptions
     }
 
     /**
      * Returns all subscribes that should be used by the sub scopes.
      */
-    fun subscriptionsForSubScopes(): List<EventSubscriptionImpl<*>> {
+    fun subscriptionsForSubScopes(): List<EventSubscriptionImpl<*>> = withGraphLock {
         val subscriptions = subscriptions.values.flatten().toMutableList()
         subscriptions.addAll(parentSubscriptionsCache.values.flatten())
-        return subscriptions
+        subscriptions
     }
 
     /**
      * Returns all subscriptions that should be used by the parent scopes.
      */
-    fun subscriptionsForParentScope(): List<EventSubscriptionImpl<*>> {
+    fun subscriptionsForParentScope(): List<EventSubscriptionImpl<*>> = withGraphLock {
         val subscriptions = subscriptions.values.flatten().toMutableList()
         subscriptions.addAll(childSubscriptionsCache.values.flatten())
-        return subscriptions
+        subscriptions
     }
 
-    override fun subscribedEventTypes(): Set<KType> {
+    override fun subscribedEventTypes(): Set<KType> = withGraphLock {
         val types = subscriptions.keys.toMutableSet()
         types.addAll(childSubscriptionsCache.keys)
         types.addAll(parentSubscriptionsCache.keys)
-        return types
+        types
     }
 
     /**
      * Returns all subscribed event types that should be seen by the parent scopes.
      */
-    fun subscribedEventTypesForParentScope(): Set<KType> {
+    fun subscribedEventTypesForParentScope(): Set<KType> = withGraphLock {
         val types = subscriptions.keys.toMutableSet()
         types.addAll(childSubscriptionsCache.keys)
-        return types
+        types
     }
 
     /**
      * Returns all subscribed event types that should be seen by the child scopes.
      */
-    fun subscribedEventTypesForChildScope(): Set<KType> {
+    fun subscribedEventTypesForChildScope(): Set<KType> = withGraphLock {
         val types = subscriptions.keys.toMutableSet()
         types.addAll(parentSubscriptionsCache.keys)
-        return types
+        types
     }
 
     override fun collectiveSubscriptions(): Collection<EventSubscription<*>> {
         return subscriptionsForCurrentScope()
     }
 
-    override fun collectiveSubscriptionsForType(eventType: KType): TreeSet<EventSubscriptionImpl<*>> {
-        if (eventType in eventTypeCache) {
-            return eventTypeCache[eventType]!!
-        }
+    override fun collectiveSubscriptionsForType(eventType: KType): List<EventSubscriptionImpl<*>> {
+        // Published snapshots never change. A racing hit can dispatch the pre-update snapshot.
+        return eventTypeCache[eventType] ?: matchingSubscriptions(eventType)
+    }
+
+    private fun matchingSubscriptions(eventType: KType): List<EventSubscriptionImpl<*>> = withGraphLock {
+        eventTypeCache[eventType]?.let { return it }
 
         val subscriptions = subscriptionTreeSet()
         subscriptions.addAll(this.subscriptions.filterKeys { type -> eventType.isSubtypeOf(type) }.values.flatten())
         subscriptions.addAll(parentSubscriptionsCache.filterKeys { type -> eventType.isSubtypeOf(type) }.values.flatten())
         subscriptions.addAll(childSubscriptionsCache.filterKeys { type -> eventType.isSubtypeOf(type) }.values.flatten())
-        eventTypeCache[eventType] = subscriptions
-        return subscriptions
+        Collections.unmodifiableList(subscriptions.toList()).also { eventTypeCache[eventType] = it }
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -115,8 +192,8 @@ internal class EventScopeImpl(
         }
     }
 
-    override fun <T : Any> handleEvent(type: KType, postOrder: Int, callback: (T) -> Unit): EventSubscriptionImpl<T> {
-        val subscription = EventSubscriptionImpl<T>(this, type, postOrder, UUID.randomUUID(), callback)
+    override fun <T : Any> handleEvent(type: KType, postOrder: Int, callback: (T) -> Unit): EventSubscriptionImpl<T> = withGraphLock {
+        val subscription = EventSubscriptionImpl(this, type, postOrder, UUID.randomUUID(), callback)
 
         if (subscription.type in subscriptions) {
             subscriptions[subscription.type]!!.add(subscription)
@@ -125,10 +202,10 @@ internal class EventScopeImpl(
         }
         cacheRegisterSubscription(subscription)
 
-        return subscription
+        subscription
     }
 
-    override fun registerAnnotated(instance: Any): EventScope {
+    override fun registerAnnotated(instance: Any): EventScope = withGraphLock {
         // Return existing sub scope if the instance was already used to create a sub scope of this scope.
         val existing = annotatedSubScope(instance)
         if (existing != null) {
@@ -149,28 +226,28 @@ internal class EventScopeImpl(
             val postOrder = subscription.postOrder
             val type = function.parameters[1].type
             scope.handleEvent<Any>(type, postOrder) { event ->
-                function.call(instance, event)
+                val _ = function.call(instance, event)
             }
         }
 
         // Register scope.
         register(scope)
-        return scope
+        scope
     }
 
-    override fun unregisterAnnotated(instance: Any) {
-        val scope = annotatedSubScope(instance) ?: return
+    override fun unregisterAnnotated(instance: Any) = withGraphLock {
+        val scope = annotatedSubScope(instance) ?: return@withGraphLock
         unregister(scope)
     }
 
-    override fun annotatedSubScope(instance: Any): EventScope? {
-        return subScopes.find { it.annotatedInstance == instance }
+    override fun annotatedSubScope(instance: Any): EventScope? = withGraphLock {
+        subScopes.find { it.annotatedInstance == instance }
     }
 
     /**
      * Unregisters the given [subscription] from this scope.
      */
-    fun unregisterSubscription(subscription: EventSubscription<*>) {
+    fun unregisterSubscription(subscription: EventSubscription<*>) = withGraphLock {
         require(subscription is EventSubscriptionImpl)
 
         // Unregister subscription.
@@ -184,22 +261,46 @@ internal class EventScopeImpl(
 
     override fun register(scope: EventScope) {
         require(scope is EventScopeImpl)
-        this.subScopes.add(scope)
-        scope.parentScopes.add(this)
+        withBothGraphs(scope) {
+            // Merge graphs if needed.
+            if (scope.graph !== graph) {
+                val component = checkNotNull(scope.componentUnlessConnectedTo(this))
+                for (member in component) {
+                    member.graph = graph
+                }
+            }
 
-        // Update cache.
-        this.cacheRegisterChildScope(scope)
-        scope.cacheRegisterParentScope(this)
+            // Register connection.
+            subScopes.add(scope)
+            scope.parentScopes.add(this)
+
+            // Update cache.
+            cacheRegisterChildScope(scope)
+            scope.cacheRegisterParentScope(this)
+        }
     }
 
     override fun unregister(scope: EventScope) {
         require(scope is EventScopeImpl)
-        this.subScopes.remove(scope)
-        scope.parentScopes.remove(this)
+        withGraphLock {
+            if (!subScopes.remove(scope)) {
+                // Skip if scope was never a subscope.
+                return
+            }
+            scope.parentScopes.remove(this)
 
-        // Update cache.
-        this.cacheUnregisterChildScope(scope)
-        scope.cacheUnregisterParentScope(this)
+            // Update cache.
+            cacheUnregisterChildScope(scope)
+            scope.cacheUnregisterParentScope(this)
+
+            // Split graphs if needed.
+            val detached = scope.componentUnlessConnectedTo(this) ?: return
+            val newGraph = EventScopeGraph()
+            // Hold both monitors until every member points at the new one.
+            synchronized(newGraph) {
+                for (member in detached) member.graph = newGraph
+            }
+        }
     }
 
     override fun createSubScope(): EventScopeImpl {
@@ -363,7 +464,7 @@ internal fun subscriptionTreeSet(): TreeSet<EventSubscriptionImpl<*>> {
 internal typealias SubscriptionsCache = MutableMap<KType, TreeSet<EventSubscriptionImpl<*>>>
 
 internal fun SubscriptionsCache.mergeAll(cache2: SubscriptionsCache) {
-    for ((type, subscriptions) in cache2) {
+    for ([type, subscriptions] in cache2) {
         if (type in this) {
             this[type]!!.addAll(subscriptions)
         } else {
