@@ -1,6 +1,6 @@
 # Event
 
-[![GitHub CI Status](https://img.shields.io/github/actions/workflow/status/voxelpi/event/ci.yml?branch=main&label=CI&style=for-the-badge)]()
+[![GitHub CI Status](https://img.shields.io/github/actions/workflow/status/voxelpi/event/build-publish-commit.yml?branch=main&label=CI&style=for-the-badge)]()
 [![Sonatype Nexus (Releases)](https://img.shields.io/nexus/r/net.voxelpi.event/event?server=https%3A%2F%2Frepo.voxelpi.net&nexusVersion=3&style=for-the-badge&label=stable&color=blue)]()
 [![Sonatype Nexus (Snapshots)](https://img.shields.io/nexus/s/net.voxelpi.event/event?server=https%3A%2F%2Frepo.voxelpi.net&nexusVersion=3&style=for-the-badge&label=dev)]()
 
